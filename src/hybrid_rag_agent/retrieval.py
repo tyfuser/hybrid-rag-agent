@@ -150,15 +150,17 @@ def reciprocal_rank_fusion(
     rankings: Sequence[Sequence[RetrievalHit]],
     k: int = 60,
     top_k: int = 5,
+    weights: Sequence[float] | None = None,
 ) -> List[RetrievalHit]:
-    """Fuse multiple ranked lists using Reciprocal Rank Fusion (Cormack et al., 2009)."""
+    """Fuse multiple ranked lists using Weighted Reciprocal Rank Fusion."""
+    w_list = list(weights) if weights is not None else [1.0] * len(rankings)
     scores: Dict[str, float] = {}
     doc_map: Dict[str, Document] = {}
-    for ranking in rankings:
+    for w, ranking in zip(w_list, rankings):
         for rank, hit in enumerate(ranking, start=1):
             doc_id = hit.doc.doc_id
             doc_map[doc_id] = hit.doc
-            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)
+            scores[doc_id] = scores.get(doc_id, 0.0) + w / (k + rank)
 
     ordered = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
     return [
@@ -168,14 +170,19 @@ def reciprocal_rank_fusion(
 
 
 class CrossFeatureReranker:
-    """Lightweight cross-encoder style reranker combining title match, bigram proximity, and coverage."""
+    """Lightweight cross-encoder style reranker combining IDF-weighted coverage, title match, and bigram proximity."""
 
     def rerank(
-        self, query: str, candidates: Sequence[RetrievalHit], top_k: int = 5
+        self,
+        query: str,
+        candidates: Sequence[RetrievalHit],
+        top_k: int = 5,
+        idf_map: Dict[str, float] | None = None,
     ) -> List[RetrievalHit]:
         q_tokens = tokenize(query)
         q_set = set(q_tokens)
         q_bigrams = set(zip(q_tokens, q_tokens[1:])) if len(q_tokens) >= 2 else set()
+        total_idf = sum((idf_map.get(t, 1.0) if idf_map else 1.0) for t in q_set) or 1.0
 
         rescored: List[RetrievalHit] = []
         for hit in candidates:
@@ -186,15 +193,16 @@ class CrossFeatureReranker:
                 set(zip(body_tokens, body_tokens[1:])) if len(body_tokens) >= 2 else set()
             )
 
-            coverage = len(q_set & (title_tokens | body_set)) / max(len(q_set), 1)
-            title_hit = len(q_set & title_tokens) / max(len(q_set), 1)
+            matched = q_set & (title_tokens | body_set)
+            idf_cov = sum((idf_map.get(t, 1.0) if idf_map else 1.0) for t in matched) / total_idf
+            title_idf = sum((idf_map.get(t, 1.0) if idf_map else 1.0) for t in (q_set & title_tokens)) / total_idf
             bigram_hit = (
                 len(q_bigrams & body_bigrams) / max(len(q_bigrams), 1)
                 if q_bigrams
                 else 0.0
             )
-            # Combine base RRF score with cross-interaction features
-            final_score = hit.score * 10.0 + 1.4 * coverage + 1.1 * title_hit + 0.9 * bigram_hit
+            # Preserve strong retrieval rank prior while boosting IDF-weighted lexical/title/phrase alignment
+            final_score = hit.score * 45.0 + 0.35 * idf_cov + 0.30 * title_idf + 0.20 * bigram_hit
             rescored.append(RetrievalHit(doc=hit.doc, score=final_score, source="rerank"))
 
         rescored.sort(key=lambda h: h.score, reverse=True)
@@ -202,17 +210,21 @@ class CrossFeatureReranker:
 
 
 class HybridRetriever:
-    """Unified interface supporting bm25, dense, hybrid (RRF), and hybrid+rerank modes."""
+    """Unified interface supporting bm25, dense, hybrid (Weighted RRF), and hybrid+rerank modes."""
 
     def __init__(
         self,
         documents: Iterable[Document],
         embed_fn: Callable[[str], List[float]] = default_char_ngram_embedder,
+        bm25_weight: float = 0.8,
+        dense_weight: float = 0.2,
     ) -> None:
         self.documents = list(documents)
         self.bm25 = BM25Index(self.documents)
         self.dense = DenseIndex(self.documents, embed_fn=embed_fn)
         self.reranker = CrossFeatureReranker()
+        self.bm25_weight = bm25_weight
+        self.dense_weight = dense_weight
 
     def search(
         self, query: str, *, top_k: int = 5, mode: str = "hybrid_rerank"
@@ -222,12 +234,17 @@ class HybridRetriever:
         if mode == "dense":
             return self.dense.search(query, top_k=top_k)
 
-        pool_k = max(top_k * 3, 10)
+        pool_k = max(top_k * 3, 20)
         bm25_hits = self.bm25.search(query, top_k=pool_k)
         dense_hits = self.dense.search(query, top_k=pool_k)
-        fused = reciprocal_rank_fusion([bm25_hits, dense_hits], k=60, top_k=pool_k)
+        fused = reciprocal_rank_fusion(
+            [bm25_hits, dense_hits],
+            k=60,
+            top_k=pool_k,
+            weights=[self.bm25_weight, self.dense_weight],
+        )
         if mode == "hybrid":
             return fused[:top_k]
         if mode == "hybrid_rerank":
-            return self.reranker.rerank(query, fused, top_k=top_k)
+            return self.reranker.rerank(query, fused, top_k=top_k, idf_map=self.bm25._idf)
         raise ValueError(f"Unsupported retrieval mode: {mode}")
