@@ -25,6 +25,11 @@ def test_agent_sse_streaming_endpoint_and_tools_listing():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        with urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+            assert "hybrid-rag-agent" in html and "Run 4-Stage Agent" in html
+
         with urlopen(f"http://127.0.0.1:{port}/v1/tools") as resp:
             assert resp.status == 200
             tools = json.loads(resp.read())["tools"]

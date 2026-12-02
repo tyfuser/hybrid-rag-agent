@@ -1,10 +1,29 @@
+<div align="center">
+
 # hybrid-rag-agent
+
+**An end-to-end, citation-verified Multi-Agent + Hybrid RAG framework — with a built-in Live Web Console and real BEIR SciFact benchmarks.**
 
 [![CI](https://github.com/tyfuser/hybrid-rag-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/tyfuser/hybrid-rag-agent/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](src/hybrid_rag_agent/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-A lightweight, production-oriented **Multi-Agent + Hybrid RAG + Tool-Calling & Evaluation Framework** built for verifiable, citation-grounded AI workflows:
+[Why This Exists](#why-this-exists-in-plain-english) · [Architecture](#architecture) · [BEIR SciFact Benchmark](#real-world-benchmark-beir-scifact-5183-scientific-abstracts--300-test-queries) · [Quick Start](#quick-start)
+
+</div>
+
+---
+
+## Why This Exists (In Plain English / 一句话看懂)
+
+Standard RAG demos fail in real products for three reasons: (1) pure vector search misses exact technical terms/IDs while pure keyword search misses paraphrases; (2) hung external tools block the entire server; and (3) LLMs fabricate citations that aren't in the retrieved context.
+
+**`hybrid-rag-agent`** solves all three in a clean, zero-bloat end-to-end stack:
+- **Best of Both Worlds Retrieval:** Combines **Okapi BM25** (exact keywords) + **Neural Dense Embeddings (`BAAI/bge-small-en-v1.5`)** via **Weighted RRF + IDF Reranking** — reaching **83.7% Recall@10** and **78.7% Recall@5** on 5,183 real scientific abstracts (BEIR SciFact).
+- **Non-Blocking Tool Circuit-Breaker:** Every tool call is guarded by parameter validation, strict wall-clock timeouts (returns immediately with fallback even if a downstream RPC hangs), and latency tracking.
+- **Citation Hallucination Guard + Live Web Console:** Streams all 4 stages (`Planner → Retrieval → Tool Calling → Verification`) live to **`http://localhost:8081`** and flags any fabricated `[doc_id]` citation automatically.
+
+### Core Modules
 
 - **Hybrid Retrieval (`retrieval.py`)**: Combines from-scratch **Okapi BM25** lexical search, pluggable **Dense Vector** retrieval, **Reciprocal Rank Fusion (RRF)**, and **Cross-Feature Reranking**.
 - **Controlled Tool-Calling Bridge (`tools.py`)**: Enforces required-parameter schema validation, per-tool **timeout circuit-breaking**, latency telemetry, and deterministic **fallback handlers** — including built-in quantitative calculators (`kv_cache_memory_estimator`, `lesion_volume_calculator`).

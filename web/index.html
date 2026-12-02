@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>hybrid-rag-agent · Live 4-Stage Verifiable Agent Console</title>
+  <style>
+    :root { --bg: #0b0f17; --card: #131a26; --border: #233047; --text: #e6edf7; --muted: #8b9bb4; --accent: #a78bfa; --green: #34d399; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px; }
+    header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 20px; }
+    .pill { font-size: 12px; color: var(--green); background: rgba(52, 211, 153, 0.12); padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(52, 211, 153, 0.35); }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    input { width: 100%; background: #0d131e; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 10px; font-size: 14px; margin-bottom: 12px; }
+    button { background: var(--accent); color: #0e071f; border: none; border-radius: 8px; padding: 10px 18px; font-weight: 600; cursor: pointer; font-size: 14px; }
+    .timeline { display: flex; flex-direction: column; gap: 10px; }
+    .step { background: #0d131e; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; padding: 12px; font-size: 13px; white-space: pre-wrap; }
+    .stage { font-weight: 700; text-transform: uppercase; font-size: 11px; color: var(--accent); margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>hybrid-rag-agent · Verifiable 4-Stage Agent Console</h1>
+      <span class="pill">BM25 + Dense + Weighted RRF + Verifier</span>
+    </header>
+    <div class="panel">
+      <label for="q">Ask a technical question (streams Planner → Retrieval → Tool Calling → Citation Verification)</label>
+      <input id="q" value="eliminate fragmented memory via block table paging" />
+      <button onclick="runAgent()">Run 4-Stage Agent</button>
+    </div>
+    <div class="timeline" id="timeline"></div>
+  </div>
+  <script>
+    async function runAgent() {
+      const tl = document.getElementById('timeline');
+      tl.innerHTML = '';
+      const resp = await fetch('/v1/agent/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: document.getElementById('q').value,
+          tool_call: {
+            name: 'kv_cache_memory_estimator',
+            params: { layers: 32, kv_heads: 8, head_dim: 128, seq_len: 4096, batch_size: 8 }
+          }
+        })
+      });
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '', curEvent = 'message';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (line.startsWith('event: ')) curEvent = line.slice(7).trim();
+          else if (line.startsWith('data: ')) {
+            if (curEvent === 'done') continue;
+            const data = JSON.parse(line.slice(6));
+            const div = document.createElement('div');
+            div.className = 'step';
+            div.innerHTML = `<div class="stage">${curEvent}</div>${JSON.stringify(data, null, 2)}`;
+            tl.appendChild(div);
+          }
+        }
+      }
+    }
+  </script>
+</body>
+</html>
