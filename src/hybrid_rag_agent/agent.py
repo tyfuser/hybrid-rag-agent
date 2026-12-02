@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional
 
 from .retrieval import HybridRetriever, RetrievalHit
 from .tools import ToolRegistry, ToolResult, build_default_registry
@@ -65,10 +65,12 @@ class MultiAgentOrchestrator:
         retriever: HybridRetriever,
         tools: Optional[ToolRegistry] = None,
         top_k: int = 3,
+        synthesizer: Optional[Callable[[str, List[RetrievalHit], List[ToolResult]], str]] = None,
     ) -> None:
         self.retriever = retriever
         self.tools = tools or build_default_registry()
         self.top_k = top_k
+        self.synthesizer = synthesizer
 
     def stream_run(
         self,
@@ -119,26 +121,25 @@ class MultiAgentOrchestrator:
             events.append(tool_event)
             yield tool_event
 
-        # Synthesize citation-grounded draft
-        lines: List[str] = []
-        for h in hits:
-            snippet = h.doc.content.strip().split(".")[0]
-            lines.append(f"- {h.doc.title}: {snippet}. [{h.doc.doc_id}]")
-        for tr in tool_results:
-            if tr.ok:
-                lines.append(f"- Quantitative tool ({tr.tool_name}): {tr.output} [tool:{tr.tool_name}]")
-        draft_answer = "\n".join(lines) if lines else "No grounded evidence found."
+        # Synthesize citation-grounded draft (or invoke plugged-in LLM synthesizer)
+        if self.synthesizer is not None:
+            draft_answer = self.synthesizer(query, hits, tool_results)
+        else:
+            lines: List[str] = []
+            for h in hits:
+                snippet = h.doc.content.strip().split(".")[0]
+                lines.append(f"- {h.doc.title}: {snippet}. [{h.doc.doc_id}]")
+            for tr in tool_results:
+                if tr.ok:
+                    lines.append(f"- Quantitative tool ({tr.tool_name}): {tr.output} [tool:{tr.tool_name}]")
+            draft_answer = "\n".join(lines) if lines else "No grounded evidence found."
 
-        # Stage 4: Verifier / Hallucination Guard
+        # Stage 4: Verifier / Hallucination Guard (delegates directly to audit_citations)
         valid_ids = {h.doc.doc_id for h in hits}
-        found_citations = [
-            c for c in _CITATION_RE.findall(draft_answer) if not c.startswith("tool:")
-        ]
-        grounded_citations = [c for c in found_citations if c in valid_ids]
-        grounding_score = (
-            len(grounded_citations) / len(found_citations) if found_citations else 0.0
-        )
-        verified = bool(hits) and grounding_score == 1.0
+        audit = audit_citations(draft_answer, valid_ids)
+        grounded_citations = audit.grounded_citations
+        grounding_score = audit.grounding_score
+        verified = bool(hits) and audit.verified
 
         verify_event = AgentEvent(
             stage="verification",
@@ -146,6 +147,7 @@ class MultiAgentOrchestrator:
                 "verified": verified,
                 "grounding_score": round(grounding_score, 3),
                 "citations": grounded_citations,
+                "unsupported_citations": audit.unsupported_citations,
             },
         )
         events.append(verify_event)

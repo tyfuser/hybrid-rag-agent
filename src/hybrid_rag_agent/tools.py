@@ -60,48 +60,52 @@ class ToolRegistry:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(spec.handler, params)
-            try:
-                value = future.result(timeout=spec.timeout_s)
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(spec.handler, params)
+        try:
+            value = future.result(timeout=spec.timeout_s)
+            return ToolResult(
+                tool_name=name,
+                ok=True,
+                output=value,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except FuturesTimeout:
+            future.cancel()
+            if spec.fallback is not None:
                 return ToolResult(
                     tool_name=name,
                     ok=True,
-                    output=value,
+                    output=spec.fallback(params),
+                    error=f"Timed out after {spec.timeout_s}s; fallback executed",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    fallback_used=True,
                 )
-            except FuturesTimeout:
-                if spec.fallback is not None:
-                    return ToolResult(
-                        tool_name=name,
-                        ok=True,
-                        output=spec.fallback(params),
-                        error=f"Timed out after {spec.timeout_s}s; fallback executed",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        fallback_used=True,
-                    )
+            return ToolResult(
+                tool_name=name,
+                ok=False,
+                error=f"Tool '{name}' timed out after {spec.timeout_s}s",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if spec.fallback is not None:
                 return ToolResult(
                     tool_name=name,
-                    ok=False,
-                    error=f"Tool '{name}' timed out after {spec.timeout_s}s",
+                    ok=True,
+                    output=spec.fallback(params),
+                    error=f"{type(exc).__name__}: {exc}; fallback executed",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    fallback_used=True,
                 )
-            except Exception as exc:  # noqa: BLE001
-                if spec.fallback is not None:
-                    return ToolResult(
-                        tool_name=name,
-                        ok=True,
-                        output=spec.fallback(params),
-                        error=f"{type(exc).__name__}: {exc}; fallback executed",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        fallback_used=True,
-                    )
-                return ToolResult(
-                    tool_name=name,
-                    ok=False,
-                    error=f"{type(exc).__name__}: {exc}",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                )
+            return ToolResult(
+                tool_name=name,
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        finally:
+            # Non-blocking shutdown so a hung tool never stalls the caller past timeout_s
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def build_default_registry() -> ToolRegistry:

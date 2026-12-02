@@ -23,7 +23,7 @@ def test_tool_registry_validation_timeout_and_fallback():
     reg = ToolRegistry()
 
     def slow_tool(_params):
-        time.sleep(0.3)
+        time.sleep(2.0)
         return "too-late"
 
     reg.register(
@@ -42,11 +42,14 @@ def test_tool_registry_validation_timeout_and_fallback():
     assert not bad.ok
     assert "Missing required parameters" in bad.error
 
-    # Timeout triggers circuit-breaker fallback
+    # Timeout triggers non-blocking circuit-breaker fallback (must NOT wait 2.0s!)
+    t0 = time.perf_counter()
     fb = reg.invoke("slow_lookup", {"id": "case-42"})
+    elapsed = time.perf_counter() - t0
     assert fb.ok
     assert fb.fallback_used
     assert fb.output == {"id": "case-42", "cached": True}
+    assert elapsed < 0.25, f"Circuit-breaker blocked caller for {elapsed:.2f}s"
 
 
 def test_default_quantitative_tools():
@@ -92,3 +95,18 @@ def test_multi_agent_closed_loop_streaming_and_citation_verification():
     assert result.grounding_score == 1.0
     assert "doc-paged-attn" in result.citations
     assert len(result.tool_results) == 1 and result.tool_results[0].ok
+
+
+def test_orchestrator_catches_hallucinating_synthesizer():
+    docs, _ = build_benchmark_corpus()
+    retriever = HybridRetriever(docs)
+
+    def hallucinating_llm(_q, hits, _tools):
+        return f"Grounded fact [{hits[0].doc.doc_id}] plus fabricated claim [doc-nonexistent-999]."
+
+    agent = MultiAgentOrchestrator(retriever, top_k=3, synthesizer=hallucinating_llm)
+    res = agent.run("eliminate fragmented memory via block table paging")
+    assert not res.verified
+    assert res.grounding_score == 0.5
+    verify_evt = [e for e in res.events if e.stage == "verification"][0]
+    assert verify_evt.payload["unsupported_citations"] == ["doc-nonexistent-999"]
