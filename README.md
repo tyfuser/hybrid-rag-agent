@@ -8,7 +8,8 @@ A lightweight, production-oriented **Multi-Agent + Hybrid RAG + Tool-Calling & E
 
 - **Hybrid Retrieval (`retrieval.py`)**: Combines from-scratch **Okapi BM25** lexical search, pluggable **Dense Vector** retrieval, **Reciprocal Rank Fusion (RRF)**, and **Cross-Feature Reranking**.
 - **Controlled Tool-Calling Bridge (`tools.py`)**: Enforces required-parameter schema validation, per-tool **timeout circuit-breaking**, latency telemetry, and deterministic **fallback handlers** — including built-in quantitative calculators (`kv_cache_memory_estimator`, `lesion_volume_calculator`).
-- **4-Stage Closed-Loop Multi-Agent Orchestrator (`agent.py`)**: `Planner -> Hybrid Retriever -> Tool Executor -> Citation Grounding Verifier`, emitting structured streaming events (`plan`, `retrieval`, `tool_call`, `verification`, `answer`) for low-latency SSE clients.
+- **4-Stage Closed-Loop Multi-Agent Orchestrator (`agent.py`)**: `Planner -> Hybrid Retriever -> Tool Executor -> Citation Grounding Verifier` (`audit_citations`), catching unsupported/hallucinated references and emitting structured streaming events (`plan`, `retrieval`, `tool_call`, `verification`, `answer`).
+- **Zero-Dependency SSE Streaming Server (`server.py`)**: `POST /v1/agent/stream` (`text/event-stream`), `GET /v1/tools`, and `GET /health`.
 - **Reproducible Ablation Evaluation Harness (`eval.py`)**: Measures `Recall@1`, `Recall@3`, `MRR@5`, and `NDCG@5` across `bm25`, `dense`, `hybrid`, and `hybrid_rerank`.
 
 ---

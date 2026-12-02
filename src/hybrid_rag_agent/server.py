@@ -1,0 +1,73 @@
+"""Zero-dependency HTTP/SSE Streaming Server for hybrid-rag-agent."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from typing import Any, Dict
+
+from .agent import MultiAgentOrchestrator
+from .eval import build_benchmark_corpus
+from .retrieval import HybridRetriever
+
+
+def create_agent_server(
+    host: str = "127.0.0.1",
+    port: int = 8081,
+    orchestrator: MultiAgentOrchestrator | None = None,
+) -> ThreadingHTTPServer:
+    if orchestrator is None:
+        docs, _ = build_benchmark_corpus()
+        orchestrator = MultiAgentOrchestrator(HybridRetriever(docs), top_k=3)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                self._send_json(200, {"status": "ok", "service": "hybrid-rag-agent"})
+                return
+            if self.path == "/v1/tools":
+                self._send_json(200, {"tools": orchestrator.tools.list_tools()})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/v1/agent/stream":
+                self._send_json(404, {"error": "not_found"})
+                return
+
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            query = str(req.get("query", "")).strip()
+            tool_call = req.get("tool_call")
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            for event in orchestrator.stream_run(query, tool_call=tool_call):
+                frame = f"event: {event.stage}\ndata: {json.dumps(event.payload)}\n\n"
+                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.flush()
+
+            self.wfile.write(b"event: done\ndata: {}\n\n")
+            self.wfile.flush()
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+if __name__ == "__main__":
+    srv = create_agent_server("0.0.0.0", 8081)
+    print("hybrid-rag-agent SSE server listening on http://0.0.0.0:8081")
+    srv.serve_forever()

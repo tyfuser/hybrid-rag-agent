@@ -13,6 +13,28 @@ _CITATION_RE = re.compile(r"\[([a-zA-Z0-9_-]+)\]")
 
 
 @dataclass(frozen=True)
+class CitationAudit:
+    verified: bool
+    grounding_score: float
+    grounded_citations: List[str]
+    unsupported_citations: List[str]
+
+
+def audit_citations(text: str, valid_doc_ids: set[str]) -> CitationAudit:
+    """Audit all [doc_id] citations in a generated answer against retrieved evidence IDs."""
+    found = [c for c in _CITATION_RE.findall(text) if not c.startswith("tool:")]
+    grounded = [c for c in found if c in valid_doc_ids]
+    unsupported = [c for c in found if c not in valid_doc_ids]
+    score = len(grounded) / len(found) if found else 0.0
+    return CitationAudit(
+        verified=bool(grounded) and not unsupported,
+        grounding_score=score,
+        grounded_citations=grounded,
+        unsupported_citations=unsupported,
+    )
+
+
+@dataclass(frozen=True)
 class AgentEvent:
     stage: str  # plan | retrieval | tool_call | verification | answer
     payload: Dict[str, Any]
