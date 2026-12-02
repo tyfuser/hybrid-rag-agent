@@ -1,0 +1,94 @@
+"""Unit and integration tests for Hybrid RAG retrieval, Tool Calling circuit-breakers, and Multi-Agent verification."""
+import time
+
+from hybrid_rag_agent import (
+    Document,
+    HybridRetriever,
+    MultiAgentOrchestrator,
+    ToolRegistry,
+)
+from hybrid_rag_agent.eval import build_benchmark_corpus, run_ablation_benchmark
+from hybrid_rag_agent.tools import ToolSpec, build_default_registry
+
+
+def test_hybrid_retrieval_modes_and_ablation():
+    results = {r.mode: r for r in run_ablation_benchmark()}
+    assert set(results.keys()) == {"bm25", "dense", "hybrid", "hybrid_rerank"}
+    assert results["hybrid_rerank"].recall_at_1 >= 0.85
+    assert results["hybrid_rerank"].recall_at_3 == 1.0
+    assert results["hybrid_rerank"].mrr_at_5 >= results["bm25"].mrr_at_5
+
+
+def test_tool_registry_validation_timeout_and_fallback():
+    reg = ToolRegistry()
+
+    def slow_tool(_params):
+        time.sleep(0.3)
+        return "too-late"
+
+    reg.register(
+        ToolSpec(
+            name="slow_lookup",
+            description="Simulates a hung downstream RPC.",
+            required_params={"id"},
+            handler=slow_tool,
+            timeout_s=0.05,
+            fallback=lambda p: {"id": p["id"], "cached": True},
+        )
+    )
+
+    # Missing param rejected immediately
+    bad = reg.invoke("slow_lookup", {})
+    assert not bad.ok
+    assert "Missing required parameters" in bad.error
+
+    # Timeout triggers circuit-breaker fallback
+    fb = reg.invoke("slow_lookup", {"id": "case-42"})
+    assert fb.ok
+    assert fb.fallback_used
+    assert fb.output == {"id": "case-42", "cached": True}
+
+
+def test_default_quantitative_tools():
+    reg = build_default_registry()
+
+    kv = reg.invoke(
+        "kv_cache_memory_estimator",
+        {"layers": 32, "kv_heads": 8, "head_dim": 128, "seq_len": 4096, "batch_size": 8},
+    )
+    assert kv.ok
+    assert kv.output["kv_cache_gib"] == 4.0
+
+    vol = reg.invoke(
+        "lesion_volume_calculator",
+        {"axis_a_mm": 12.0, "axis_b_mm": 10.0, "axis_c_mm": 8.0},
+    )
+    assert vol.ok
+    assert vol.output["volume_mm3"] > 500.0
+
+
+def test_multi_agent_closed_loop_streaming_and_citation_verification():
+    docs, _ = build_benchmark_corpus()
+    retriever = HybridRetriever(docs)
+    agent = MultiAgentOrchestrator(retriever, top_k=3)
+
+    events = []
+    gen = agent.stream_run(
+        "how does BlockTable prevent KV cache fragmentation",
+        tool_call={
+            "name": "kv_cache_memory_estimator",
+            "params": {"layers": 32, "kv_heads": 8, "head_dim": 128, "seq_len": 2048},
+        },
+    )
+    try:
+        while True:
+            events.append(next(gen))
+    except StopIteration as stop:
+        result = stop.value
+
+    stages = [e.stage for e in events]
+    assert stages == ["plan", "retrieval", "tool_call", "verification", "answer"]
+    assert result.verified
+    assert result.grounding_score == 1.0
+    assert "doc-paged-attn" in result.citations
+    assert len(result.tool_results) == 1 and result.tool_results[0].ok
