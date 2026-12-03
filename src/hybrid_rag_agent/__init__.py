@@ -7,7 +7,14 @@ from .retrieval import (
     build_default_embedder,
 )
 from .tools import ToolRegistry, ToolResult
-from .agent import AgentEvent, MultiAgentOrchestrator, OrchestratorResult, verify_answer
+from .agent import (
+    AgentEvent,
+    MultiAgentOrchestrator,
+    OrchestratorResult,
+    make_openai_planner,
+    make_openai_synthesizer,
+    verify_answer,
+)
 
 __all__ = [
     "Document",
@@ -21,5 +28,7 @@ __all__ = [
     "AgentEvent",
     "MultiAgentOrchestrator",
     "OrchestratorResult",
+    "make_openai_planner",
+    "make_openai_synthesizer",
     "verify_answer",
 ]

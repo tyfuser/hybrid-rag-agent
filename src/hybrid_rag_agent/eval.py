@@ -18,7 +18,7 @@ class EvalMetrics:
 
 
 def build_benchmark_corpus() -> Tuple[List[Document], List[Tuple[str, str]]]:
-    """Curated AI Infra, Multi-Agent & Clinical VLM corpus with ground-truth relevant doc IDs."""
+    """Curated AI Infra & Multi-Agent RAG corpus with ground-truth relevant doc IDs."""
     docs = [
         Document(
             "doc-paged-attn",
@@ -51,9 +51,9 @@ def build_benchmark_corpus() -> Tuple[List[Document], List[Tuple[str, str]]]:
             "Combining lexical Okapi BM25 with dense vector retrieval via Reciprocal Rank Fusion and cross-encoder reranking improves recall on exact identifiers and semantic queries.",
         ),
         Document(
-            "doc-dpo-hallucination",
-            "DPO Alignment for Clinical Hallucination Suppression",
-            "Direct Preference Optimization combined with clinical knowledge constraints reduces unsupported findings in radiology VLM report generation.",
+            "doc-citation-verifier",
+            "Citation Grounding and Polarity Conflict Verification",
+            "Auditing declarative sentences for valid source citations, lexical overlap, and negation polarity consistency suppresses hallucinated claims in RAG outputs.",
         ),
         Document(
             "doc-tool-calling",
@@ -89,7 +89,7 @@ def build_benchmark_corpus() -> Tuple[List[Document], List[Tuple[str, str]]]:
         ("routing sparse tokens to experts with balance loss", "doc-moe-routing"),
         ("collective allreduce deadlock from missing stream sync", "doc-rccl-deadlock"),
         ("combining lexical search and vector embeddings via rank fusion", "doc-hybrid-rag"),
-        ("reducing hallucinated radiology findings with preference alignment", "doc-dpo-hallucination"),
+        ("auditing citations lexical overlap and polarity conflicts to suppress hallucinations", "doc-citation-verifier"),
         ("enforcing schema checks and timeout fallbacks in agent plugins", "doc-tool-calling"),
         ("quantized fused onnx inference on jetson hardware", "doc-tensorrt-edge"),
         ("fusing depth maps with slam for occluded 6d pose", "doc-rgbd-slam"),

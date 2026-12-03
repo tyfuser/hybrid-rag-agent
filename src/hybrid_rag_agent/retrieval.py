@@ -339,7 +339,15 @@ class DenseIndex:
         else:
             self.embedder_mode = getattr(embed_fn, "embedder_mode", "custom")
         self.embed_fn = embed_fn
-        self._vectors = [self.embed_fn(d.full_text) for d in self.documents]
+        encode_batch = getattr(self.embed_fn, "encode_batch", None)
+        if self.documents and callable(encode_batch):
+            batch_vecs = encode_batch([d.full_text for d in self.documents])
+            self._vectors = [
+                [float(x) for x in (v.tolist() if hasattr(v, "tolist") else v)]
+                for v in batch_vecs
+            ]
+        else:
+            self._vectors = [self.embed_fn(d.full_text) for d in self.documents]
 
     def search(self, query: str, top_k: int = 5) -> List[RetrievalHit]:
         if not self.documents:
@@ -427,8 +435,8 @@ class HybridRetriever:
         self,
         documents: Iterable[Document],
         embed_fn: Optional[Callable[[str], List[float]]] = None,
-        bm25_weight: float = 0.8,
-        dense_weight: float = 0.2,
+        bm25_weight: Optional[float] = None,
+        dense_weight: Optional[float] = None,
         model_dir: str | Path | None = None,
     ) -> None:
         self.documents = list(documents)
@@ -437,6 +445,10 @@ class HybridRetriever:
         else:
             embedder_mode = getattr(embed_fn, "embedder_mode", "custom")
         self.embedder_mode = embedder_mode
+        if bm25_weight is None:
+            bm25_weight = 0.45 if embedder_mode == "bge-small-en-v1.5" else 0.8
+        if dense_weight is None:
+            dense_weight = 0.55 if embedder_mode == "bge-small-en-v1.5" else 0.2
         self.bm25 = BM25Index(self.documents)
         self.dense = DenseIndex(self.documents, embed_fn=embed_fn)
         self.reranker = CrossFeatureReranker()

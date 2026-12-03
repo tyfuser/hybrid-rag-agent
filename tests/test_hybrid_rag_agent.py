@@ -202,3 +202,53 @@ def test_verifier_catches_fabricated_claim_with_real_doc_id():
     )
     assert not audit.verified
     assert len(audit.ungrounded_claims) == 1
+
+
+def test_bge_retriever_defaults_and_batch_encoding():
+    class FakeBGEEmbedder:
+        embedder_mode = "bge-small-en-v1.5"
+
+        def __init__(self):
+            self.batch_calls = 0
+            self.single_calls = 0
+
+        def encode_batch(self, texts):
+            self.batch_calls += 1
+            return [[1.0, 0.0] for _ in texts]
+
+        def __call__(self, text):
+            self.single_calls += 1
+            return [1.0, 0.0]
+
+    docs, _ = build_benchmark_corpus()
+    embedder = FakeBGEEmbedder()
+    retriever = HybridRetriever(docs, embed_fn=embedder)
+    assert retriever.embedder_mode == "bge-small-en-v1.5"
+    assert retriever.bm25_weight == 0.45
+    assert retriever.dense_weight == 0.55
+    assert embedder.batch_calls == 1
+    assert embedder.single_calls == 0
+
+
+def test_stage1_planner_tool_schema_and_routing():
+    docs, _ = build_benchmark_corpus()
+    retriever = HybridRetriever(docs)
+    reg = build_default_registry()
+    schemas = reg.to_openai_tools()
+    names = {s["function"]["name"] for s in schemas}
+    assert {"kv_cache_memory_estimator", "lesion_volume_calculator"} <= names
+
+    def mock_planner(_query, _tools):
+        return {
+            "name": "kv_cache_memory_estimator",
+            "arguments": {"layers": 32, "kv_heads": 8, "head_dim": 128, "seq_len": 2048},
+        }
+
+    mock_planner.mode = "openai_tools"
+    agent = MultiAgentOrchestrator(retriever, tools=reg, top_k=3, planner=mock_planner)
+    res = agent.run("estimate KV cache memory for BlockTable paging")
+    assert res.verified
+    assert len(res.tool_results) == 1 and res.tool_results[0].ok
+    plan_evt = [e for e in res.events if e.stage == "plan"][0]
+    assert plan_evt.payload["requires_tool"] is True
+    assert plan_evt.payload["planner_mode"] == "openai_tools"

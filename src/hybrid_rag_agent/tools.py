@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import math
 import threading
 import time
-from typing import Any, Callable, Dict, Set
+from typing import Any, Callable, Dict, List, Set
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,30 @@ class ToolRegistry:
 
     def list_tools(self) -> Dict[str, str]:
         return {name: spec.description for name, spec in self._tools.items()}
+
+    def to_openai_tools(self) -> List[Dict[str, Any]]:
+        """Export registered tools as OpenAI Chat Completions `tools` function-calling schemas."""
+        schemas: List[Dict[str, Any]] = []
+        for spec in self._tools.values():
+            props = {
+                param: {"type": "number", "description": f"Parameter '{param}' for {spec.name}."}
+                for param in sorted(spec.required_params)
+            }
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": {
+                            "type": "object",
+                            "properties": props,
+                            "required": sorted(spec.required_params),
+                        },
+                    },
+                }
+            )
+        return schemas
 
     def circuit_state(self, name: str) -> str:
         with self._lock:
