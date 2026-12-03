@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybrid-rag-agent"
+version = "0.2.0"
+description = "Citation-verified Multi-Agent + Hybrid RAG framework with pure-PyTorch BGE, stateful tool circuit-breakers, and SSE console."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+neural = [
+    "torch>=2.1,<3.0",
+    "safetensors>=0.4,<1.0",
+    "numpy>=1.26,<3.0",
+]
+dev = [
+    "pytest>=8.0,<9.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

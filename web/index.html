@@ -9,9 +9,12 @@
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
     .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px; }
-    header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 18px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 18px; }
     h1 { margin: 0; font-size: 20px; }
+    .badges { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .pill { font-size: 12px; color: var(--green); background: rgba(52, 211, 153, 0.12); padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(52, 211, 153, 0.35); }
+    .pill.extractive { color: #fbbf24; background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.4); }
+    .pill.muted { color: var(--muted); background: rgba(139, 155, 180, 0.1); border-color: rgba(139, 155, 180, 0.3); }
     .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
     label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
     input { width: 100%; background: #0d131e; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 10px; font-size: 14px; margin-bottom: 12px; }
@@ -25,7 +28,10 @@
   <div class="wrap">
     <header>
       <h1>hybrid-rag-agent · Verifiable 4-Stage Agent Console</h1>
-      <span class="pill">BM25 + Dense + Weighted RRF + Verifier</span>
+      <div class="badges">
+        <span class="pill extractive" id="mode-badge">DETERMINISTIC EXTRACTIVE MODE</span>
+        <span class="pill muted" id="embedder-badge">embedder: checking...</span>
+      </div>
     </header>
     <div class="panel">
       <label for="q">Ask a question (streams Planner → Hybrid Retrieval → Optional Tool → Citation Verifier)</label>
@@ -35,6 +41,25 @@
     <div class="timeline" id="timeline"></div>
   </div>
   <script>
+    async function loadHealth() {
+      try {
+        const res = await fetch('/health');
+        if (!res.ok) return;
+        const info = await res.json();
+        const modeBadge = document.getElementById('mode-badge');
+        if (info.synthesizer_mode === 'openai') {
+          modeBadge.textContent = 'OPENAI LLM MODE';
+          modeBadge.className = 'pill';
+        } else {
+          modeBadge.textContent = 'DETERMINISTIC EXTRACTIVE MODE';
+          modeBadge.className = 'pill extractive';
+        }
+        const embBadge = document.getElementById('embedder-badge');
+        embBadge.textContent = `embedder: ${info.embedder_mode || 'unknown'}`;
+      } catch (_err) {}
+    }
+    loadHealth();
+
     async function runAgent() {
       const tl = document.getElementById('timeline');
       tl.textContent = '';
@@ -71,7 +96,7 @@
             const badge = document.createElement('div');
             badge.className = 'stage';
             badge.textContent = curEvent;
-            if (curEvent === 'verification' && data.verified === false) {
+            if ((curEvent === 'verification' && data.verified === false) || curEvent === 'verification_failed') {
               div.style.borderLeftColor = '#f87171';
               badge.style.color = '#f87171';
             }

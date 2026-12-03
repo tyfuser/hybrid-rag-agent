@@ -1,14 +1,25 @@
-from .retrieval import Document, HybridRetriever, RetrievalHit
+from .retrieval import (
+    Document,
+    HashEmbedder,
+    HybridRetriever,
+    PureTorchBGE,
+    RetrievalHit,
+    build_default_embedder,
+)
 from .tools import ToolRegistry, ToolResult
-from .agent import AgentEvent, MultiAgentOrchestrator, OrchestratorResult
+from .agent import AgentEvent, MultiAgentOrchestrator, OrchestratorResult, verify_answer
 
 __all__ = [
     "Document",
+    "HashEmbedder",
     "HybridRetriever",
+    "PureTorchBGE",
     "RetrievalHit",
+    "build_default_embedder",
     "ToolRegistry",
     "ToolResult",
     "AgentEvent",
     "MultiAgentOrchestrator",
     "OrchestratorResult",
+    "verify_answer",
 ]

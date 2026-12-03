@@ -22,9 +22,9 @@
 
 `hybrid-rag-agent` combines lexical + neural retrieval, stateful tool-calling circuit-breakers, and strict citation auditing into a clean end-to-end Python stack:
 
-- **Hybrid Retrieval (`retrieval.py`):** Fuses from-scratch **Okapi BM25** with **`BAAI/bge-small-en-v1.5`** via **Weighted RRF + IDF Reranking** (evaluated on official BEIR SciFact: 5,183 biomedical abstracts, 300 test queries).
-- **Stateful Tool Circuit-Breaker (`tools.py`):** Bounded worker pool with schema validation, non-blocking wall-clock timeouts, protected fallbacks, and `CLOSED → OPEN → HALF_OPEN` state transitions.
-- **Pluggable LLM & Citation ID Verification (`agent.py`, `server.py`):** Plugs into `paged-infer` / vLLM / OpenAI via `make_openai_synthesizer()`, performs strict `[doc-*]` / `[tool:*]` Citation ID Presence Verification against retrieved evidence (preventing fabricated IDs; semantic NLI can be layered on top), and streams all 4 stages live to `http://localhost:8081`.
+- **Hybrid Retrieval (`retrieval.py`):** Fuses from-scratch **Okapi BM25** with **`PureTorchBGE`** (`BAAI/bge-small-en-v1.5`, pure PyTorch + safetensors, lazy-imported) via **Weighted RRF + IDF Reranking**, with an explicit `HashEmbedder` (`offline-hash-fallback`) for zero-dependency CI.
+- **Stateful Tool Circuit-Breaker (`tools.py`):** Bounded worker pool with schema validation, non-blocking wall-clock timeouts, hung-thread-safe per-tool semaphore permits (released only on worker completion), protected fallbacks, and `CLOSED → OPEN → HALF_OPEN` state transitions.
+- **Pluggable LLM & Dual Citation + Lexical Grounding Verifier (`agent.py`, `server.py`):** Plugs into `paged-infer` / vLLM / OpenAI via `make_openai_synthesizer()`, verifies both `[doc-*]` / `[tool:*]` ID existence AND lexical content grounding (`verify_answer()`), suppresses unverified answers (`event: verification_failed`), and streams all 4 stages live to `http://127.0.0.1:8081`.
 
 ### Core Modules
 
@@ -63,7 +63,7 @@ Reproduced via [`scripts/eval_beir_scifact_neural.py`](scripts/eval_beir_scifact
 | **`hybrid_rerank` (BM25 + BGE-small + IDF Rerank)** | 58.3% | 77.3% | **83.7%** | 0.6635 | 0.6980 |
 
 Key takeaways:
-- **Hybrid RRF** outperforms both pure BM25 (`+6.7%`) and pure neural `BGE-small` (`+2.0%`) on **`Recall@5` (`78.7%`)**, while **Hybrid + IDF Rerank** achieves the highest **`Recall@10` (`83.7%`, `+5.4%` over BM25)** — critical for downstream LLM readers where missing evidence in Top-10 caps answer faithfulness.
+- On BEIR SciFact (300 queries), standalone dense **`BAAI/bge-small-en-v1.5`** achieves the highest `NDCG@10` (**`0.7022`**) and `Recall@1` (`60.0%`), while **`hybrid`** (BM25 + BGE-small Weighted RRF) improves **`Recall@5`** (`78.7%` vs `76.7%` dense / `72.0%` BM25) and **`hybrid_rerank`** improves **`Recall@10`** (`83.7%` vs `83.0%` dense / `78.3%` BM25) at `0.6980` `NDCG@10` — valuable for downstream LLM readers where missing evidence in Top-10 caps answer faithfulness.
 
 ### 2. Zero-Weight Fallback Ablation (Why Naive 1:1 RRF Fails)
 Reproduced via [`scripts/eval_beir_scifact.py`](scripts/eval_beir_scifact.py) (zero external weights):
@@ -74,11 +74,21 @@ Reproduced via [`scripts/eval_beir_scifact.py`](scripts/eval_beir_scifact.py) (z
 ## Quick Start
 
 ```bash
-# Run unit & integration tests
+# Run unit & integration tests (uses zero-dependency offline-hash-fallback)
 PYTHONPATH=src pytest -v
 
 # Run the retrieval ablation benchmark
 PYTHONPATH=src python -m hybrid_rag_agent.eval
+
+# Launch the live 4-stage HTTP/SSE web console on http://127.0.0.1:8081
+# (defaults to DETERMINISTIC EXTRACTIVE MODE; bind host overridable via --host)
+PYTHONPATH=src python -m hybrid_rag_agent.server --port 8081
+
+# Optional: enable OpenAI / vLLM / paged-infer LLM synthesis (OPENAI LLM MODE)
+OPENAI_API_KEY="sk-..." PYTHONPATH=src python -m hybrid_rag_agent.server --port 8081
+
+# Optional: enable local BAAI/bge-small-en-v1.5 neural dense embeddings (requires `pip install -e ".[neural]"`)
+HYBRID_RAG_BGE_DIR=/path/to/bge-small-en-v1.5 PYTHONPATH=src python -m hybrid_rag_agent.server --port 8081
 ```
 
 ### Programmatic Usage
@@ -104,5 +114,5 @@ print(result.verified, result.grounding_score, result.citations)
 
 ```bash
 docker build -t hybrid-rag-agent .
-docker run --rm hybrid-rag-agent
+docker run --rm -p 8081:8081 hybrid-rag-agent
 ```

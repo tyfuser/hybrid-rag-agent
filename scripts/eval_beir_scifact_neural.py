@@ -17,137 +17,15 @@ from typing import Dict, List, Set
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-from safetensors import safe_open
 
-from hybrid_rag_agent.retrieval import BM25Index, CrossFeatureReranker, Document, RetrievalHit, reciprocal_rank_fusion
-
-
-_BASIC_RE = re.compile(r"[a-z0-9]+|[^\s\w]")
-
-
-class WordPieceTokenizer:
-    """Minimal BERT WordPiece tokenizer reading HuggingFace vocab.txt."""
-
-    def __init__(self, vocab_path: Path) -> None:
-        self.vocab: Dict[str, int] = {}
-        with open(vocab_path, "r", encoding="utf-8") as f:
-            for idx, line in enumerate(f):
-                self.vocab[line.rstrip("\r\n")] = idx
-        self.cls_id = self.vocab["[CLS]"]
-        self.sep_id = self.vocab["[SEP]"]
-        self.unk_id = self.vocab["[UNK]"]
-        self.pad_id = self.vocab["[PAD]"]
-
-    def encode(self, text: str, max_len: int = 256) -> List[int]:
-        ids = [self.cls_id]
-        for word in _BASIC_RE.findall(text.lower()):
-            if word in self.vocab:
-                ids.append(self.vocab[word])
-            else:
-                start = 0
-                sub_ids: List[int] = []
-                bad = False
-                while start < len(word):
-                    end = len(word)
-                    found = None
-                    while start < end:
-                        piece = word[start:end] if start == 0 else f"##{word[start:end]}"
-                        if piece in self.vocab:
-                            found = self.vocab[piece]
-                            break
-                        end -= 1
-                    if found is None:
-                        bad = True
-                        break
-                    sub_ids.append(found)
-                    start = end
-                ids.extend([self.unk_id] if bad else sub_ids)
-            if len(ids) >= max_len - 1:
-                break
-        ids = ids[: max_len - 1] + [self.sep_id]
-        return ids
-
-
-class PureTorchBGE:
-    """Zero-transformers PyTorch inference for BAAI/bge-small-en-v1.5 (BERT encoder)."""
-
-    def __init__(self, model_dir: Path, device: torch.device) -> None:
-        self.device = device
-        self.tok = WordPieceTokenizer(model_dir / "vocab.txt")
-        with open(model_dir / "config.json", "r", encoding="utf-8") as f:
-            self.cfg = json.load(f)
-        self.n_layers = self.cfg["num_hidden_layers"]
-        self.n_heads = self.cfg["num_attention_heads"]
-        self.hidden = self.cfg["hidden_size"]
-        self.head_dim = self.hidden // self.n_heads
-        self.eps = self.cfg["layer_norm_eps"]
-
-        self.w: Dict[str, torch.Tensor] = {}
-        with safe_open(model_dir / "model.safetensors", framework="pt") as sf:
-            for k in sf.keys():
-                self.w[k] = sf.get_tensor(k).to(device=device, dtype=torch.float32)
-
-    @torch.inference_mode()
-    def encode_batch(self, texts: List[str], batch_size: int = 64, max_len: int = 256) -> np.ndarray:
-        out_vecs: List[np.ndarray] = []
-        w = self.w
-        for start in range(0, len(texts), batch_size):
-            batch_ids = [self.tok.encode(t, max_len=max_len) for t in texts[start : start + batch_size]]
-            max_t = max(len(x) for x in batch_ids)
-            bsz = len(batch_ids)
-            input_ids = torch.full((bsz, max_t), self.tok.pad_id, dtype=torch.long, device=self.device)
-            attn_mask = torch.zeros((bsz, max_t), dtype=torch.float32, device=self.device)
-            for i, seq in enumerate(batch_ids):
-                input_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
-                attn_mask[i, : len(seq)] = 1.0
-
-            pos_ids = torch.arange(max_t, dtype=torch.long, device=self.device).unsqueeze(0)
-            x = (
-                w["embeddings.word_embeddings.weight"][input_ids]
-                + w["embeddings.position_embeddings.weight"][pos_ids]
-                + w["embeddings.token_type_embeddings.weight"][0]
-            )
-            x = F.layer_norm(x, (self.hidden,), w["embeddings.LayerNorm.weight"], w["embeddings.LayerNorm.bias"], self.eps)
-
-            # Additive mask: [B, 1, 1, T]
-            ext_mask = (1.0 - attn_mask).unsqueeze(1).unsqueeze(2) * -1e9
-
-            for l in range(self.n_layers):
-                p = f"encoder.layer.{l}"
-                q = F.linear(x, w[f"{p}.attention.self.query.weight"], w[f"{p}.attention.self.query.bias"])
-                k = F.linear(x, w[f"{p}.attention.self.key.weight"], w[f"{p}.attention.self.key.bias"])
-                v = F.linear(x, w[f"{p}.attention.self.value.weight"], w[f"{p}.attention.self.value.bias"])
-
-                q = q.view(bsz, max_t, self.n_heads, self.head_dim).transpose(1, 2)
-                k = k.view(bsz, max_t, self.n_heads, self.head_dim).transpose(1, 2)
-                v = v.view(bsz, max_t, self.n_heads, self.head_dim).transpose(1, 2)
-
-                scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim) + ext_mask
-                probs = F.softmax(scores, dim=-1)
-                ctx = (probs @ v).transpose(1, 2).contiguous().view(bsz, max_t, self.hidden)
-                attn_out = F.linear(ctx, w[f"{p}.attention.output.dense.weight"], w[f"{p}.attention.output.dense.bias"])
-                x = F.layer_norm(
-                    x + attn_out,
-                    (self.hidden,),
-                    w[f"{p}.attention.output.LayerNorm.weight"],
-                    w[f"{p}.attention.output.LayerNorm.bias"],
-                    self.eps,
-                )
-
-                inter = F.gelu(F.linear(x, w[f"{p}.intermediate.dense.weight"], w[f"{p}.intermediate.dense.bias"]))
-                out = F.linear(inter, w[f"{p}.output.dense.weight"], w[f"{p}.output.dense.bias"])
-                x = F.layer_norm(
-                    x + out,
-                    (self.hidden,),
-                    w[f"{p}.output.LayerNorm.weight"],
-                    w[f"{p}.output.LayerNorm.bias"],
-                    self.eps,
-                )
-
-            cls_emb = F.normalize(x[:, 0, :], p=2, dim=-1)
-            out_vecs.append(cls_emb.cpu().numpy())
-        return np.vstack(out_vecs)
+from hybrid_rag_agent.retrieval import (
+    BM25Index,
+    CrossFeatureReranker,
+    Document,
+    PureTorchBGE,
+    RetrievalHit,
+    reciprocal_rank_fusion,
+)
 
 
 def score_rankings(rankings: Dict[str, List[str]], qrels: Dict[str, Set[str]]):

@@ -27,6 +27,7 @@ class ToolSpec:
     handler: Callable[[Dict[str, Any]], Any]
     timeout_s: float = 2.0
     fallback: Callable[[Dict[str, Any]], Any] | None = None
+    max_concurrency: int = 2
 
 
 class ToolRegistry:
@@ -52,7 +53,7 @@ class ToolRegistry:
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
-        self._tool_semaphores[spec.name] = threading.Semaphore(2)
+        self._tool_semaphores[spec.name] = threading.Semaphore(max(1, spec.max_concurrency))
 
     def list_tools(self) -> Dict[str, str]:
         return {name: spec.description for name, spec in self._tools.items()}
@@ -135,7 +136,32 @@ class ToolRegistry:
         if sem is not None and not sem.acquire(blocking=False):
             return self._run_fallback(spec, params, f"Per-tool concurrency limit reached for '{name}'", t0)
 
-        future = self._pool.submit(spec.handler, params)
+        permit_lock = threading.Lock()
+        permit_released = False
+
+        def _release_permit(_fut: Any = None) -> None:
+            nonlocal permit_released
+            if sem is None:
+                return
+            with permit_lock:
+                if permit_released:
+                    return
+                permit_released = True
+            sem.release()
+
+        try:
+            future = self._pool.submit(spec.handler, params)
+        except Exception as exc:  # noqa: BLE001
+            _release_permit()
+            with self._lock:
+                self._half_open_probe.pop(name, None)
+            self._record_failure(name)
+            return self._run_fallback(spec, params, f"{type(exc).__name__}: {exc}", t0)
+
+        # Release the per-tool semaphore ONLY when the worker thread actually finishes
+        # (prevents hung timed-out threads from leaking permits and over-subscribing the pool).
+        future.add_done_callback(_release_permit)
+
         try:
             value = future.result(timeout=spec.timeout_s)
             self._record_success(name)
@@ -155,8 +181,11 @@ class ToolRegistry:
         finally:
             with self._lock:
                 self._half_open_probe.pop(name, None)
-            if sem is not None:
-                sem.release()
+            # If the future already finished (normal completion, exception, or cancelled before start),
+            # release synchronously to avoid any microsecond callback race for sequential callers.
+            # If still running (hung worker after timeout), leave release to the done_callback.
+            if future.done():
+                _release_permit()
 
 
 def build_default_registry() -> ToolRegistry:

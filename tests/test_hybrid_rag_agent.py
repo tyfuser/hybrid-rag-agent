@@ -1,4 +1,5 @@
 """Unit and integration tests for Hybrid RAG retrieval, Tool Calling circuit-breakers, and Multi-Agent verification."""
+import threading
 import time
 
 from hybrid_rag_agent import (
@@ -6,6 +7,8 @@ from hybrid_rag_agent import (
     HybridRetriever,
     MultiAgentOrchestrator,
     ToolRegistry,
+    build_default_embedder,
+    verify_answer,
 )
 from hybrid_rag_agent.eval import build_benchmark_corpus, run_ablation_benchmark
 from hybrid_rag_agent.tools import ToolSpec, build_default_registry
@@ -97,16 +100,105 @@ def test_multi_agent_closed_loop_streaming_and_citation_verification():
     assert len(result.tool_results) == 1 and result.tool_results[0].ok
 
 
+def test_default_embedder_reports_offline_hash_fallback(monkeypatch):
+    monkeypatch.delenv("HYBRID_RAG_BGE_DIR", raising=False)
+    embed_fn, mode = build_default_embedder()
+    assert mode == "offline-hash-fallback"
+    vec = embed_fn("BlockTable paging")
+    assert len(vec) == 256
+
+    docs, _ = build_benchmark_corpus()
+    retriever = HybridRetriever(docs)
+    assert retriever.embedder_mode == "offline-hash-fallback"
+
+
+def test_hung_thread_does_not_leak_semaphore_permit_until_worker_finishes():
+    # High failure_threshold keeps circuit CLOSED so we isolate per-tool semaphore accounting
+    reg = ToolRegistry(max_workers=4, failure_threshold=10)
+    release_worker = threading.Event()
+    worker_started = threading.Event()
+
+    def hung_tool(params):
+        worker_started.set()
+        if params.get("block"):
+            release_worker.wait(timeout=2.0)
+        return {"ok": True}
+
+    reg.register(
+        ToolSpec(
+            name="hung_rpc",
+            description="Blocks worker thread past timeout.",
+            required_params={"block"},
+            handler=hung_tool,
+            timeout_s=0.05,
+            fallback=lambda _p: {"fallback": True},
+            max_concurrency=1,
+        )
+    )
+
+    # First call times out, but the worker thread is STILL running and must retain its permit
+    r1 = reg.invoke("hung_rpc", {"block": True})
+    assert r1.ok and r1.fallback_used
+    assert "timed out" in r1.error
+    assert worker_started.wait(timeout=1.0)
+
+    # Second call while worker is still hung must hit per-tool concurrency limit immediately
+    r2 = reg.invoke("hung_rpc", {"block": False})
+    assert r2.ok and r2.fallback_used
+    assert "Per-tool concurrency limit reached" in r2.error
+
+    # Once the hung worker finishes, done_callback releases the permit and next call succeeds
+    release_worker.set()
+    deadline = time.monotonic() + 1.0
+    r3 = None
+    while time.monotonic() < deadline:
+        r3 = reg.invoke("hung_rpc", {"block": False})
+        if r3.ok and not r3.fallback_used:
+            break
+        time.sleep(0.01)
+    assert r3 is not None and r3.ok and not r3.fallback_used
+    assert r3.output == {"ok": True}
+
+
 def test_orchestrator_catches_hallucinating_synthesizer():
     docs, _ = build_benchmark_corpus()
     retriever = HybridRetriever(docs)
 
     def hallucinating_llm(_q, hits, _tools):
-        return f"Grounded fact [{hits[0].doc.doc_id}] plus fabricated claim [doc-nonexistent-999]."
+        return (
+            f"{hits[0].doc.title} [{hits[0].doc.doc_id}] "
+            "plus fabricated claim [doc-nonexistent-999]."
+        )
 
     agent = MultiAgentOrchestrator(retriever, top_k=3, synthesizer=hallucinating_llm)
     res = agent.run("eliminate fragmented memory via block table paging")
     assert not res.verified
     assert res.grounding_score == 0.5
+    stages = [e.stage for e in res.events]
+    assert "answer" not in stages
+    assert "verification_failed" in stages
     verify_evt = [e for e in res.events if e.stage == "verification"][0]
     assert verify_evt.payload["unsupported_citations"] == ["doc-nonexistent-999"]
+
+
+def test_verifier_catches_fabricated_claim_with_real_doc_id():
+    docs, _ = build_benchmark_corpus()
+    retriever = HybridRetriever(docs)
+
+    def fabricated_with_real_id(_q, hits, _tools):
+        return f"Quantum teleportation increases GPU clock speed by 500% [{hits[0].doc.doc_id}]."
+
+    agent = MultiAgentOrchestrator(retriever, top_k=3, synthesizer=fabricated_with_real_id)
+    res = agent.run("eliminate fragmented memory via block table paging")
+    assert not res.verified
+    assert res.grounding_score == 0.0
+    stages = [e.stage for e in res.events]
+    assert "answer" not in stages
+    assert "verification_failed" in stages
+
+    audit = verify_answer(
+        f"Quantum teleportation increases GPU clock speed by 500% [{res.hits[0].doc.doc_id}].",
+        res.hits,
+    )
+    assert not audit.verified
+    assert len(audit.ungrounded_claims) == 1

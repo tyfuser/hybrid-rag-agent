@@ -1,12 +1,14 @@
 """Zero-dependency HTTP/SSE Streaming Server for hybrid-rag-agent."""
 from __future__ import annotations
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict
 
-from .agent import MultiAgentOrchestrator
+from .agent import MultiAgentOrchestrator, make_openai_synthesizer
 from .eval import build_benchmark_corpus
 from .retrieval import HybridRetriever
 
@@ -20,7 +22,20 @@ def create_agent_server(
 ) -> ThreadingHTTPServer:
     if orchestrator is None:
         docs, _ = build_benchmark_corpus()
-        orchestrator = MultiAgentOrchestrator(HybridRetriever(docs), top_k=3)
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+        synthesizer = None
+        if api_key or base_url:
+            synthesizer = make_openai_synthesizer(
+                base_url=base_url or "https://api.openai.com/v1/chat/completions",
+                model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+                api_key=api_key,
+            )
+        orchestrator = MultiAgentOrchestrator(
+            HybridRetriever(docs),
+            top_k=3,
+            synthesizer=synthesizer,
+        )
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -44,7 +59,15 @@ def create_agent_server(
                 self.wfile.write(body)
                 return
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "service": "hybrid-rag-agent"})
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "service": "hybrid-rag-agent",
+                        "synthesizer_mode": orchestrator.synthesizer_mode,
+                        "embedder_mode": orchestrator.retriever.embedder_mode,
+                    },
+                )
                 return
             if self.path == "/v1/tools":
                 self._send_json(200, {"tools": orchestrator.tools.list_tools()})
@@ -92,7 +115,16 @@ def create_agent_server(
     return ThreadingHTTPServer((host, port), Handler)
 
 
-if __name__ == "__main__":
-    srv = create_agent_server("0.0.0.0", 8081)
-    print("hybrid-rag-agent SSE server listening on http://0.0.0.0:8081")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="hybrid-rag-agent HTTP/SSE server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8081, help="Bind port (default: 8081)")
+    args = parser.parse_args()
+
+    srv = create_agent_server(args.host, args.port)
+    print(f"hybrid-rag-agent SSE server listening on http://{args.host}:{args.port}")
     srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -3,8 +3,8 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY . .
 
-RUN pip install --no-cache-dir pytest
+RUN pip install --no-cache-dir -e ".[dev]"
 
-ENV PYTHONPATH=src
+EXPOSE 8081
 
-CMD ["sh", "-c", "python -m pytest -v && python -m hybrid_rag_agent.eval"]
+CMD ["python", "-m", "hybrid_rag_agent.server", "--host", "0.0.0.0", "--port", "8081"]
