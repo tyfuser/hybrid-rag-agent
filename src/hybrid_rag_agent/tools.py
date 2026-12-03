@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 import math
+import threading
 import time
 from typing import Any, Callable, Dict, Set
 
@@ -29,16 +30,74 @@ class ToolSpec:
 
 
 class ToolRegistry:
-    """Controlled Tool-Calling bridge with parameter validation, timeout guard, and fallback."""
+    """Controlled Tool-Calling bridge with parameter validation, bounded worker pool,
+    stateful circuit-breaker (CLOSED -> OPEN -> HALF_OPEN), and protected fallback.
+    """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_workers: int = 8,
+        failure_threshold: int = 3,
+        recovery_timeout_s: float = 5.0,
+    ) -> None:
         self._tools: Dict[str, ToolSpec] = {}
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tool-exec")
+        self._lock = threading.Lock()
+        self._failure_threshold = failure_threshold
+        self._recovery_timeout_s = recovery_timeout_s
+        self._failures: Dict[str, int] = {}
+        self._open_until: Dict[str, float] = {}
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
 
     def list_tools(self) -> Dict[str, str]:
         return {name: spec.description for name, spec in self._tools.items()}
+
+    def circuit_state(self, name: str) -> str:
+        with self._lock:
+            until = self._open_until.get(name, 0.0)
+            if until <= 0.0:
+                return "CLOSED"
+            return "OPEN" if time.monotonic() < until else "HALF_OPEN"
+
+    def _run_fallback(self, spec: ToolSpec, params: Dict[str, Any], reason: str, t0: float) -> ToolResult:
+        if spec.fallback is None:
+            return ToolResult(
+                tool_name=spec.name,
+                ok=False,
+                error=reason,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        try:
+            out = spec.fallback(params)
+            return ToolResult(
+                tool_name=spec.name,
+                ok=True,
+                output=out,
+                error=f"{reason}; fallback executed",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                fallback_used=True,
+            )
+        except Exception as fb_exc:  # noqa: BLE001
+            return ToolResult(
+                tool_name=spec.name,
+                ok=False,
+                error=f"{reason}; fallback failed: {type(fb_exc).__name__}: {fb_exc}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+    def _record_failure(self, name: str) -> None:
+        with self._lock:
+            count = self._failures.get(name, 0) + 1
+            self._failures[name] = count
+            if count >= self._failure_threshold:
+                self._open_until[name] = time.monotonic() + self._recovery_timeout_s
+
+    def _record_success(self, name: str) -> None:
+        with self._lock:
+            self._failures[name] = 0
+            self._open_until.pop(name, None)
 
     def invoke(self, name: str, params: Dict[str, Any]) -> ToolResult:
         t0 = time.perf_counter()
@@ -60,10 +119,13 @@ class ToolRegistry:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        pool = ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(spec.handler, params)
+        if self.circuit_state(name) == "OPEN":
+            return self._run_fallback(spec, params, f"Circuit OPEN for tool '{name}'", t0)
+
+        future = self._pool.submit(spec.handler, params)
         try:
             value = future.result(timeout=spec.timeout_s)
+            self._record_success(name)
             return ToolResult(
                 tool_name=name,
                 ok=True,
@@ -72,40 +134,11 @@ class ToolRegistry:
             )
         except FuturesTimeout:
             future.cancel()
-            if spec.fallback is not None:
-                return ToolResult(
-                    tool_name=name,
-                    ok=True,
-                    output=spec.fallback(params),
-                    error=f"Timed out after {spec.timeout_s}s; fallback executed",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    fallback_used=True,
-                )
-            return ToolResult(
-                tool_name=name,
-                ok=False,
-                error=f"Tool '{name}' timed out after {spec.timeout_s}s",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+            self._record_failure(name)
+            return self._run_fallback(spec, params, f"Tool '{name}' timed out after {spec.timeout_s}s", t0)
         except Exception as exc:  # noqa: BLE001
-            if spec.fallback is not None:
-                return ToolResult(
-                    tool_name=name,
-                    ok=True,
-                    output=spec.fallback(params),
-                    error=f"{type(exc).__name__}: {exc}; fallback executed",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    fallback_used=True,
-                )
-            return ToolResult(
-                tool_name=name,
-                ok=False,
-                error=f"{type(exc).__name__}: {exc}",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        finally:
-            # Non-blocking shutdown so a hung tool never stalls the caller past timeout_s
-            pool.shutdown(wait=False, cancel_futures=True)
+            self._record_failure(name)
+            return self._run_fallback(spec, params, f"{type(exc).__name__}: {exc}", t0)
 
 
 def build_default_registry() -> ToolRegistry:

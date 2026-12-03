@@ -9,7 +9,7 @@ from .retrieval import HybridRetriever, RetrievalHit
 from .tools import ToolRegistry, ToolResult, build_default_registry
 
 
-_CITATION_RE = re.compile(r"\[([a-zA-Z0-9_-]+)\]")
+_CITATION_RE = re.compile(r"\[((?:doc-[a-zA-Z0-9_-]+)|(?:tool:[a-zA-Z0-9_-]+))\]")
 
 
 @dataclass(frozen=True)
@@ -20,11 +20,29 @@ class CitationAudit:
     unsupported_citations: List[str]
 
 
-def audit_citations(text: str, valid_doc_ids: set[str]) -> CitationAudit:
-    """Audit all [doc_id] citations in a generated answer against retrieved evidence IDs."""
-    found = [c for c in _CITATION_RE.findall(text) if not c.startswith("tool:")]
-    grounded = [c for c in found if c in valid_doc_ids]
-    unsupported = [c for c in found if c not in valid_doc_ids]
+def audit_citations(
+    text: str,
+    valid_doc_ids: set[str],
+    valid_tool_names: Optional[set[str]] = None,
+) -> CitationAudit:
+    """Audit all [doc-*] and [tool:*] citations against retrieved docs and executed tools.
+    Benign prose brackets like [1] or [NOTE] are ignored; forged [tool:*] tags are caught.
+    """
+    valid_tools = valid_tool_names or set()
+    found = _CITATION_RE.findall(text)
+    grounded: List[str] = []
+    unsupported: List[str] = []
+    for c in found:
+        if c.startswith("tool:"):
+            tname = c[5:]
+            if tname in valid_tools:
+                grounded.append(c)
+            else:
+                unsupported.append(c)
+        elif c in valid_doc_ids:
+            grounded.append(c)
+        else:
+            unsupported.append(c)
     score = len(grounded) / len(found) if found else 0.0
     return CitationAudit(
         verified=bool(grounded) and not unsupported,
@@ -32,6 +50,47 @@ def audit_citations(text: str, valid_doc_ids: set[str]) -> CitationAudit:
         grounded_citations=grounded,
         unsupported_citations=unsupported,
     )
+
+
+def make_openai_synthesizer(
+    base_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    model: str = "paged-infer",
+    api_key: str = "",
+    timeout_s: float = 30.0,
+) -> Callable[[str, List[RetrievalHit], List[ToolResult]], str]:
+    """Create a real LLM synthesizer calling any OpenAI-compatible server (e.g. paged-infer or vLLM)."""
+    import json
+    from urllib.request import Request, urlopen
+
+    def _synthesize(query: str, hits: List[RetrievalHit], tools: List[ToolResult]) -> str:
+        ctx_lines = [f"[{h.doc.doc_id}] {h.doc.title}: {h.doc.content}" for h in hits]
+        for tr in tools:
+            if tr.ok:
+                ctx_lines.append(f"[tool:{tr.tool_name}] {tr.output}")
+        payload = {
+            "model": model,
+            "stream": False,
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Answer strictly using the provided sources and cite exact [doc-*] or [tool:*] IDs.",
+                },
+                {
+                    "role": "user",
+                    "content": f"Question: {query}\n\nSources:\n" + "\n".join(ctx_lines),
+                },
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = Request(base_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str(data["choices"][0]["message"]["content"])
+
+    return _synthesize
 
 
 @dataclass(frozen=True)
@@ -134,9 +193,10 @@ class MultiAgentOrchestrator:
                     lines.append(f"- Quantitative tool ({tr.tool_name}): {tr.output} [tool:{tr.tool_name}]")
             draft_answer = "\n".join(lines) if lines else "No grounded evidence found."
 
-        # Stage 4: Verifier / Hallucination Guard (delegates directly to audit_citations)
+        # Stage 4: Verifier / Hallucination Guard (validates both [doc-*] and [tool:*])
         valid_ids = {h.doc.doc_id for h in hits}
-        audit = audit_citations(draft_answer, valid_ids)
+        valid_tools = {tr.tool_name for tr in tool_results if tr.ok}
+        audit = audit_citations(draft_answer, valid_ids, valid_tool_names=valid_tools)
         grounded_citations = audit.grounded_citations
         grounding_score = audit.grounding_score
         verified = bool(hits) and audit.verified

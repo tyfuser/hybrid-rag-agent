@@ -8,20 +8,23 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](src/hybrid_rag_agent/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-[Why This Exists](#why-this-exists-in-plain-english) · [Architecture](#architecture) · [BEIR SciFact Benchmark](#real-world-benchmark-beir-scifact-5183-scientific-abstracts--300-test-queries) · [Quick Start](#quick-start)
+[Overview](#overview) · [Architecture](#architecture) · [BEIR SciFact Benchmark](#real-world-benchmark-beir-scifact-5183-scientific-abstracts--300-test-queries) · [Quick Start](#quick-start)
 
 </div>
 
+<p align="center">
+  <img src="docs/scifact_ablation.png" width="88%" alt="BEIR SciFact 5,183 biomedical abstracts retrieval ablation across BM25, BGE-small, Weighted RRF, and IDF Rerank" />
+</p>
+
 ---
 
-## Why This Exists (In Plain English / 一句话看懂)
+## Overview
 
-Standard RAG demos fail in real products for three reasons: (1) pure vector search misses exact technical terms/IDs while pure keyword search misses paraphrases; (2) hung external tools block the entire server; and (3) LLMs fabricate citations that aren't in the retrieved context.
+`hybrid-rag-agent` combines lexical + neural retrieval, stateful tool-calling circuit-breakers, and strict citation auditing into a clean end-to-end Python stack:
 
-**`hybrid-rag-agent`** solves all three in a clean, zero-bloat end-to-end stack:
-- **Best of Both Worlds Retrieval:** Combines **Okapi BM25** (exact keywords) + **Neural Dense Embeddings (`BAAI/bge-small-en-v1.5`)** via **Weighted RRF + IDF Reranking** — reaching **83.7% Recall@10** and **78.7% Recall@5** on 5,183 real scientific abstracts (BEIR SciFact).
-- **Non-Blocking Tool Circuit-Breaker:** Every tool call is guarded by parameter validation, strict wall-clock timeouts (returns immediately with fallback even if a downstream RPC hangs), and latency tracking.
-- **Citation Hallucination Guard + Live Web Console:** Streams all 4 stages (`Planner → Retrieval → Tool Calling → Verification`) live to **`http://localhost:8081`** and flags any fabricated `[doc_id]` citation automatically.
+- **Hybrid Retrieval (`retrieval.py`):** Fuses from-scratch **Okapi BM25** with **`BAAI/bge-small-en-v1.5`** via **Weighted RRF + IDF Reranking** (evaluated on official BEIR SciFact: 5,183 biomedical abstracts, 300 test queries).
+- **Stateful Tool Circuit-Breaker (`tools.py`):** Bounded worker pool with schema validation, non-blocking wall-clock timeouts, protected fallbacks, and `CLOSED → OPEN → HALF_OPEN` state transitions.
+- **Pluggable LLM & Citation Guard (`agent.py`, `server.py`):** Plugs into `paged-infer` / vLLM / OpenAI via `make_openai_synthesizer()`, validates both `[doc-*]` and `[tool:*]` tags against retrieved evidence, and streams all 4 stages live to `http://localhost:8081`.
 
 ### Core Modules
 
