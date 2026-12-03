@@ -47,9 +47,12 @@ class ToolRegistry:
         self._recovery_timeout_s = recovery_timeout_s
         self._failures: Dict[str, int] = {}
         self._open_until: Dict[str, float] = {}
+        self._half_open_probe: Dict[str, bool] = {}
+        self._tool_semaphores: Dict[str, threading.Semaphore] = {}
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
+        self._tool_semaphores[spec.name] = threading.Semaphore(2)
 
     def list_tools(self) -> Dict[str, str]:
         return {name: spec.description for name, spec in self._tools.items()}
@@ -119,8 +122,18 @@ class ToolRegistry:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        if self.circuit_state(name) == "OPEN":
+        state = self.circuit_state(name)
+        if state == "OPEN":
             return self._run_fallback(spec, params, f"Circuit OPEN for tool '{name}'", t0)
+        if state == "HALF_OPEN":
+            with self._lock:
+                if self._half_open_probe.get(name, False):
+                    return self._run_fallback(spec, params, f"Circuit HALF_OPEN probe in flight for '{name}'", t0)
+                self._half_open_probe[name] = True
+
+        sem = self._tool_semaphores.get(name)
+        if sem is not None and not sem.acquire(blocking=False):
+            return self._run_fallback(spec, params, f"Per-tool concurrency limit reached for '{name}'", t0)
 
         future = self._pool.submit(spec.handler, params)
         try:
@@ -139,6 +152,11 @@ class ToolRegistry:
         except Exception as exc:  # noqa: BLE001
             self._record_failure(name)
             return self._run_fallback(spec, params, f"{type(exc).__name__}: {exc}", t0)
+        finally:
+            with self._lock:
+                self._half_open_probe.pop(name, None)
+            if sem is not None:
+                sem.release()
 
 
 def build_default_registry() -> ToolRegistry:

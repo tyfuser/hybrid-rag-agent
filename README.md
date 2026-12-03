@@ -24,7 +24,7 @@
 
 - **Hybrid Retrieval (`retrieval.py`):** Fuses from-scratch **Okapi BM25** with **`BAAI/bge-small-en-v1.5`** via **Weighted RRF + IDF Reranking** (evaluated on official BEIR SciFact: 5,183 biomedical abstracts, 300 test queries).
 - **Stateful Tool Circuit-Breaker (`tools.py`):** Bounded worker pool with schema validation, non-blocking wall-clock timeouts, protected fallbacks, and `CLOSED → OPEN → HALF_OPEN` state transitions.
-- **Pluggable LLM & Citation Guard (`agent.py`, `server.py`):** Plugs into `paged-infer` / vLLM / OpenAI via `make_openai_synthesizer()`, validates both `[doc-*]` and `[tool:*]` tags against retrieved evidence, and streams all 4 stages live to `http://localhost:8081`.
+- **Pluggable LLM & Citation ID Verification (`agent.py`, `server.py`):** Plugs into `paged-infer` / vLLM / OpenAI via `make_openai_synthesizer()`, performs strict `[doc-*]` / `[tool:*]` Citation ID Presence Verification against retrieved evidence (preventing fabricated IDs; semantic NLI can be layered on top), and streams all 4 stages live to `http://localhost:8081`.
 
 ### Core Modules
 
